@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS messages (
     text TEXT NOT NULL,
     snr REAL,
     rssi INTEGER,
-    status TEXT
+    status TEXT,
+    sender TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages (chat_key, ts);
 """
@@ -43,17 +44,22 @@ class MessageHistory:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as cx:
             cx.executescript(_SCHEMA)
+            cols = {row[1] for row in cx.execute("PRAGMA table_info(messages)")}
+            if "sender" not in cols:
+                cx.execute("ALTER TABLE messages ADD COLUMN sender TEXT")
             result = fn(cx)
             cx.commit()
             return result
 
     def add(self, chat_key, direction, ts, text,
-            snr=None, rssi=None, status=None):
+            snr=None, rssi=None, status=None, sender=None):
         def op(cx):
             cur = cx.execute(
-                "INSERT INTO messages (chat_key, dir, ts, text, snr, rssi, status)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (chat_key, direction, int(ts), str(text), snr, rssi, status))
+                "INSERT INTO messages"
+                " (chat_key, dir, ts, text, snr, rssi, status, sender)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (chat_key, direction, int(ts), str(text), snr, rssi, status,
+                 sender))
             new_id = cur.lastrowid
             cx.execute(
                 "DELETE FROM messages WHERE chat_key = ? AND id NOT IN ("
@@ -84,12 +90,13 @@ class MessageHistory:
     def load(self, limit_per_chat=_LOAD_PER_CHAT):
         def op(cx):
             return cx.execute(
-                "SELECT chat_key, dir, ts, text, snr, rssi, status"
+                "SELECT chat_key, dir, ts, text, snr, rssi, status, sender"
                 " FROM messages ORDER BY chat_key, ts, id").fetchall()
         rows = self._run(op)
         out = {}
-        for chat_key, direction, ts, text, snr, rssi, status in rows:
+        for chat_key, direction, ts, text, snr, rssi, status, sender in rows:
             out.setdefault(chat_key, []).append(
                 {"dir": direction, "ts": ts, "text": text,
-                 "snr": snr, "rssi": rssi, "status": status})
+                 "snr": snr, "rssi": rssi, "status": status,
+                 "sender": sender})
         return {key: msgs[-limit_per_chat:] for key, msgs in out.items()}

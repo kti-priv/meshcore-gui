@@ -1,6 +1,9 @@
 """Chat page: conversation list (channels + direct messages) and bubbles."""
 
+import colorsys
+import hashlib
 import html
+import re
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
@@ -26,6 +29,20 @@ _DM_SHOW_TYPES = {1, 3}  # chat + room contacts are offered as DM threads
 _MAX_BUBBLE_WIDTH = 560
 _RECENT_WINDOW_SECS = 48 * 3600  # "Recent only" filter window for the DM list
 _ACK_PROMOTE_WINDOW_SECS = 180   # ACKs carry no id; promote the newest "sent" bubble within this window
+
+
+def sender_color(name: str) -> str:
+    """Stable dark-theme-friendly hue per sender name (channel bubbles)."""
+    hue = int(hashlib.md5(name.encode("utf-8")).hexdigest(), 16) % 360 / 360
+    r, g, b = colorsys.hls_to_rgb(hue, 0.66, 0.62)
+    return f"#{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}"
+
+
+# Channel packets carry no sender identity (see meshcore reader.py:
+# CHANNEL_MSG_RECV has only idx/txt_type/ts/text), so the only name signal
+# is the "Name:" etiquette prefix senders type into their message text.
+_NAME_PREFIX_RE = re.compile(r"^([^:\n]{1,40}:)")
+_NON_NAME_PREFIXES = {"re:", "fw:", "note:", "http:", "https:", "www:"}
 
 
 class ChatPage(QWidget):
@@ -255,9 +272,24 @@ class ChatPage(QWidget):
             self._append_row(chat, i)
         self._scroll_to_end()
 
-    def _bubble_html(self, msg):
+    def _bubble_html(self, msg, chat=None):
         body = html.escape(msg.get("text", "")).replace("\n", "<br>")
         stamp = time.strftime("%H:%M", time.localtime(msg.get("ts") or 0))
+        if msg["dir"] == "in" and chat is not None and chat["kind"] == "chan":
+            sender = str(msg.get("sender") or "").strip()
+            if sender:
+                color = sender_color(sender)
+                body = (f'<span style="color:{color};font-weight:600;">'
+                        f"{html.escape(sender)}</span> {body}")
+            else:
+                m = _NAME_PREFIX_RE.match(msg.get("text", ""))
+                if (m and any(c.isalnum() for c in m.group(1))
+                        and m.group(1).lower() not in _NON_NAME_PREFIXES):
+                    color = sender_color(m.group(1)[:-1])
+                    rest = html.escape(
+                        msg["text"][len(m.group(1)):]).replace("\n", "<br>")
+                    body = (f'<span style="color:{color};font-weight:600;">'
+                            f"{html.escape(m.group(1))}</span>{rest}")
         if msg["dir"] == "out":
             glyph = {
                 "sending": " ⏳",
@@ -284,7 +316,7 @@ class ChatPage(QWidget):
         bubble.setWordWrap(True)
         bubble.setTextInteractionFlags(Qt.TextSelectableByMouse)
         bubble.setMaximumWidth(_MAX_BUBBLE_WIDTH)
-        bubble.setText(self._bubble_html(msg))
+        bubble.setText(self._bubble_html(msg, chat))
         retry = None
         if out and msg.get("status") == "failed":
             retry = self._make_retry_button(chat, index)
@@ -320,7 +352,7 @@ class ChatPage(QWidget):
         bubble = entry.get("bubble")
         if bubble is not None:
             bubble.setProperty("failed", "true" if status == "failed" else "false")
-            bubble.setText(self._bubble_html(msg))
+            bubble.setText(self._bubble_html(msg, chat))
             bubble.style().unpolish(bubble)
             bubble.style().polish(bubble)
         row = entry.get("row")
@@ -518,7 +550,10 @@ class ChatPage(QWidget):
             ts = 0
         if not ts:
             ts = int(time.time())
-        chat["messages"].append({"dir": "in", "text": str(msg.get("text", "")), "ts": ts})
+        stored = {"dir": "in", "text": str(msg.get("text", "")), "ts": ts}
+        if msg.get("sender"):
+            stored["sender"] = str(msg["sender"])
+        chat["messages"].append(stored)
         if self.current_key is not None and self.chats.get(self.current_key) is chat:
             self._append_row(chat, len(chat["messages"]) - 1)
             self._scroll_to_end()

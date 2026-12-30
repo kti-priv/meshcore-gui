@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Throwaway: offscreen smoke test for unread badges + persisted history."""
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -21,12 +22,14 @@ from meshcore_gui.style import build_stylesheet
 now = int(time.time())
 with tempfile.TemporaryDirectory() as td:
     h = MessageHistory(os.path.join(td, "h.db"))
-    h.add("chan:3", "in", now - 10, "old ping", snr=-7.5, rssi=-90)
+    h.add("chan:3", "in", now - 10, "old ping", snr=-7.5, rssi=-90,
+          sender="Alice")
     h.add("chan:3", "out", now - 5, "pong", status="sent")
     h.mark_delivered()
     data = h.load()
     assert list(data) == ["chan:3"], data
     assert data["chan:3"][0]["status"] is None
+    assert data["chan:3"][0]["sender"] == "Alice", data["chan:3"][0]
     assert data["chan:3"][1]["status"] == "delivered", data["chan:3"][1]
     for i in range(2100):
         h.add("chan:9", "in", 200 + i, f"m{i}")
@@ -35,6 +38,25 @@ with tempfile.TemporaryDirectory() as td:
     assert d9[0]["text"] == "m100" and d9[-1]["text"] == "m2099"
     assert h.load(limit_per_chat=1)["chan:9"][0]["text"] == "m2099"
 print("history db OK")
+
+# ---- schema migration (old DB without the sender column) ----------------
+with tempfile.TemporaryDirectory() as td:
+    p = os.path.join(td, "old.db")
+    cx = sqlite3.connect(p)
+    cx.executescript(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " chat_key TEXT NOT NULL, dir TEXT NOT NULL, ts INTEGER NOT NULL,"
+        " text TEXT NOT NULL, snr REAL, rssi INTEGER, status TEXT);")
+    cx.execute("INSERT INTO messages (chat_key, dir, ts, text)"
+               " VALUES ('chan:1', 'in', 1, 'pre-migration')")
+    cx.commit()
+    cx.close()
+    h2 = MessageHistory(p)
+    h2.add("chan:1", "in", 2, "post", sender="Bob")
+    d = h2.load()["chan:1"]
+    assert [m["text"] for m in d] == ["pre-migration", "post"], d
+    assert d[0]["sender"] is None and d[1]["sender"] == "Bob", d
+print("history migration OK")
 
 # ---- backend wiring (no RF) ---------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -104,6 +126,7 @@ assert page.chats["dm:aaaaaa"]["unread"] == 0
 
 # channel message while a DM is open -> channel badge
 backend.channel_message.emit({"channel_idx": 3, "text": "ping",
+                              "sender": "Alice",
                               "sender_timestamp": now})
 citem = page._find_item(page.channel_list, "chan:3")
 assert "1 new" in citem.text(), citem.text()
@@ -120,6 +143,18 @@ msgs = page.chats["chan:3"]["messages"]
 assert [m["text"] for m in msgs] == ["yesterday ping", "old reply", "ping"], msgs
 backend.history_loaded.emit(hist)  # second connect: no duplicates
 assert len(page.chats["chan:3"]["messages"]) == 3
+ping_bubble = page.chats["chan:3"]["rows"][2]["bubble"].text()
+assert "Alice" in ping_bubble and "color:#" in ping_bubble, ping_bubble
+
+# text-prefix fallback: protocol carries no sender identity, so color the
+# "Name:" etiquette prefix in place; plain texts stay plain
+chan_chat = page.chats["chan:3"]
+prefix_html = page._bubble_html({"dir": "in", "ts": now, "text": "Carol: hi"},
+                                chan_chat)
+assert "Carol:" in prefix_html and "font-weight:600" in prefix_html, prefix_html
+plain_html = page._bubble_html({"dir": "in", "ts": now, "text": "no name here"},
+                               chan_chat)
+assert "font-weight:600" not in plain_html, plain_html
 
 # history-only thread for an unknown peer survives list rebuilds
 # (prefix must not collide with a fixture contact's first 6 hex chars)

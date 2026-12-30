@@ -444,11 +444,12 @@ class MeshBackend(QObject):
             self.history_loaded.emit(data)
 
     def _history_add(self, chat_key, direction, ts, text,
-                     snr=None, rssi=None, status=None):
+                     snr=None, rssi=None, status=None, sender=None):
         """Persist one message; a broken history store must not break chat."""
         try:
             return self._history.add(chat_key, direction, ts, text,
-                                     snr=snr, rssi=rssi, status=status)
+                                     snr=snr, rssi=rssi, status=status,
+                                     sender=sender)
         except Exception as exc:
             log.warning("history write failed: %r", exc)
             return None
@@ -893,6 +894,17 @@ class MeshBackend(QObject):
                 return name
         return None
 
+    def _sender_name(self, msg):
+        """Best-effort display name for a channel message's sender."""
+        name = str(msg.get("adv_name") or "").strip()
+        if name:
+            return name
+        for field in ("pubkey_prefix", "pubkey", "public_key"):
+            value = str(msg.get(field) or "")
+            if value:
+                return self._name_for_key_prefix(value[:12]) or value[:6]
+        return ""
+
     def _log_tx(self, kind, text):
         """Emit one TX packet-log entry, called once a send is accepted."""
         self.packet_log.emit({"ts": time.time(), "kind": kind, "text": text})
@@ -1101,12 +1113,16 @@ class MeshBackend(QObject):
     def _on_channel_message(self, ev):
         msg = _clean(ev.payload)
         msg["direction"] = "in"
+        sender = self._sender_name(msg)
+        if sender:
+            msg["sender"] = sender
         self.channel_message.emit(msg)
         idx = msg.get("channel_idx")
         if idx is not None:
             self._history_add(
                 f"chan:{idx}", "in", msg.get("sender_timestamp") or time.time(),
-                msg.get("text", ""), snr=msg.get("SNR"), rssi=msg.get("RSSI"))
+                msg.get("text", ""), snr=msg.get("SNR"), rssi=msg.get("RSSI"),
+                sender=sender or None)
 
     def _on_ack(self, ev):
         self.send_ack.emit({
