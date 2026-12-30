@@ -64,6 +64,7 @@ class ConfigPage(QWidget):
         outer.addWidget(scroll)
 
         self._set_connected(False)
+        self._set_info("mac", self.backend.address)
 
         backend.self_info.connect(self._on_self_info)
         backend.device_info.connect(self._on_device_info)
@@ -95,6 +96,7 @@ class ConfigPage(QWidget):
         grid.setColumnStretch(1, 1)
         rows = [
             ("name", "Name"),
+            ("mac", "MAC"),
             ("public_key", "Public key"),
             ("firmware", "Firmware"),
             ("manufacturer", "Manufacturer"),

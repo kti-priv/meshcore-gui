@@ -187,6 +187,11 @@ class MeshBackend(QObject):
         self._self_name = ""  # our node name, from SELF_INFO (echo source match)
         self._history = MessageHistory()
 
+    @property
+    def address(self) -> str:
+        """The BLE MAC the GUI connects with (from --addr)."""
+        return self._address
+
     # ------------------------------------------------------------------ #
     # lifecycle
     # ------------------------------------------------------------------ #

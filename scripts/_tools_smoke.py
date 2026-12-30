@@ -79,6 +79,23 @@ assert checks["probe results rendered"] >= 5, checks  # last result: status grid
 assert checks["cli lines"] >= 5, checks
 assert "not connected" in tp.cli_view.toPlainText()
 
+# the Set time button dispatches `time <now>` to the selected remote target
+import time
+backend.connection_changed.emit(True)
+tp.cli_combo.setCurrentIndex(tp.cli_combo.findData("b2" * 32))
+sent = []
+backend.send_remote_cli = lambda key, cmd: sent.append((key, cmd))
+assert tp.cli_time_btn.isEnabled()
+before = int(time.time())
+tp.cli_time_btn.click()
+assert sent and sent[0][0] == "b2" * 32, sent
+assert sent[0][1].startswith("time "), sent
+assert before <= int(sent[0][1][5:]) <= int(time.time()), sent
+assert not tp.cli_time_btn.isEnabled()  # waiting disables the whole row
+backend.cli_output.emit({"ts": 0, "target": "Test Chat", "kind": "reply",
+                         "text": "OK - clock set: 12:00 - 1/1/2026 UTC"})
+assert tp.cli_time_btn.isEnabled()
+
 window.grab().save(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "_tools_smoke.png"))
 print("smoke OK — screenshot saved")

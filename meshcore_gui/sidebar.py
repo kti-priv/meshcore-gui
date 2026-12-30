@@ -44,7 +44,7 @@ class Sidebar(QWidget):
         self._nav = []
         pages = [
             ("Chats", "\U0001f4ac", True),
-            ("Node", "\u2699\ufe0f", True),
+            ("My Node", "\u2699\ufe0f", True),
             ("Diagnostics", "\U0001f4ca", True),
             ("Tools", "\U0001f6e0\ufe0f", True),
             ("Map", "\U0001f5fa\ufe0f", False),

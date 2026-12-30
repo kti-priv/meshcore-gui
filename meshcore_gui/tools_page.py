@@ -112,6 +112,7 @@ class ToolsPage(QWidget):
 
         self.ping_run_btn.setEnabled(False)
         self.cli_send_btn.setEnabled(False)
+        self.cli_time_btn.setEnabled(False)
 
     # ------------------------------------------------------------------ #
     # building the cards
@@ -231,6 +232,13 @@ class ToolsPage(QWidget):
         self.cli_input.up_pressed.connect(self._cli_history_up)
         self.cli_input.down_pressed.connect(self._cli_history_down)
         row2.addWidget(self.cli_input, 1)
+        self.cli_time_btn = QPushButton("Set time")
+        self.cli_time_btn.setCursor(Qt.PointingHandCursor)
+        self.cli_time_btn.setToolTip(
+            "Send `time <now>` to the selected target so its clock "
+            "follows this machine's clock")
+        self.cli_time_btn.clicked.connect(self._cli_set_time)
+        row2.addWidget(self.cli_time_btn)
         self.cli_send_btn = QPushButton("Send")
         self.cli_send_btn.setProperty("primary", "true")
         self.cli_send_btn.setCursor(Qt.PointingHandCursor)
@@ -280,6 +288,9 @@ class ToolsPage(QWidget):
         self._connected = connected
         if not self._probe_running:
             self.ping_run_btn.setEnabled(connected)
+        if not self._cli_waiting:
+            self.cli_send_btn.setEnabled(connected)
+            self.cli_time_btn.setEnabled(connected)
 
     def _run_probe(self):
         key = self.ping_combo.currentData()
@@ -376,15 +387,24 @@ class ToolsPage(QWidget):
         cmd = self.cli_input.text().strip()
         if not cmd or self._cli_waiting:
             return
-        key = self.cli_combo.currentData()
         self.cli_input.clear()
         self._cli_history.append(cmd)
         self._cli_history_pos = len(self._cli_history)
+        self._dispatch_cli(cmd)
+
+    def _cli_set_time(self):
+        if self._cli_waiting:
+            return
+        self._dispatch_cli(f"time {int(time.time())}")
+
+    def _dispatch_cli(self, cmd):
+        key = self.cli_combo.currentData()
         if not key:
             self.backend.run_local_cli(cmd)
         else:
             self._cli_waiting = True
             self.cli_send_btn.setEnabled(False)
+            self.cli_time_btn.setEnabled(False)
             self.backend.send_remote_cli(key, cmd)
 
     def _cli_history_up(self):
@@ -410,6 +430,7 @@ class ToolsPage(QWidget):
         if kind != "cmd" and self._cli_waiting:
             self._cli_waiting = False
             self.cli_send_btn.setEnabled(self._connected)
+            self.cli_time_btn.setEnabled(self._connected)
         self._append_cli(entry)
 
     def _append_cli(self, entry):
