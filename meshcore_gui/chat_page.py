@@ -3,7 +3,6 @@
 import colorsys
 import hashlib
 import html
-import re
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
@@ -21,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .backend import MeshBackend
+from .backend import MeshBackend, split_name_prefix
 
 _CONTACT_TYPE_NAMES = {1: "chat", 2: "repeater", 3: "room", 4: "sensor"}
 _CONTACT_TYPE_ICONS = {1: "\U0001f4ac", 2: "\U0001f501", 3: "\U0001f3e0", 4: "\U0001f4df"}
@@ -36,13 +35,6 @@ def sender_color(name: str) -> str:
     hue = int(hashlib.md5(name.encode("utf-8")).hexdigest(), 16) % 360 / 360
     r, g, b = colorsys.hls_to_rgb(hue, 0.66, 0.62)
     return f"#{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}"
-
-
-# Channel packets carry no sender identity (see meshcore reader.py:
-# CHANNEL_MSG_RECV has only idx/txt_type/ts/text), so the only name signal
-# is the "Name:" etiquette prefix senders type into their message text.
-_NAME_PREFIX_RE = re.compile(r"^([^:\n]{1,40}:)")
-_NON_NAME_PREFIXES = {"re:", "fw:", "note:", "http:", "https:", "www:"}
 
 
 class ChatPage(QWidget):
@@ -154,6 +146,7 @@ class ChatPage(QWidget):
         backend.command_result.connect(self._on_command_result)
         backend.send_ack.connect(self._on_send_ack)
         backend.send_outcome.connect(self._on_send_outcome)
+        backend.message_stored.connect(self._on_message_stored)
         backend.history_loaded.connect(self._on_history)
 
         # keep "heard Xh" ages fresh without waiting for the next contact dump
@@ -274,23 +267,27 @@ class ChatPage(QWidget):
         self._scroll_to_end()
 
     def _bubble_html(self, msg, chat=None):
-        body = html.escape(msg.get("text", "")).replace("\n", "<br>")
+        text = msg.get("text", "")
         stamp = time.strftime("%H:%M", time.localtime(msg.get("ts") or 0))
+        body = html.escape(text).replace("\n", "<br>")
         if msg["dir"] == "in" and chat is not None and chat["kind"] == "chan":
-            sender = str(msg.get("sender") or "").strip()
+            # the firmware stamps the sender's node name onto every channel
+            # post; the backend persists the parsed name, the prefix in the
+            # text is the fallback (and gets coloured in place)
+            parsed_name, rest = split_name_prefix(text)
+            sender = str(msg.get("sender") or "").strip() or parsed_name
             if sender:
                 color = sender_color(sender)
-                body = (f'<span style="color:{color};font-weight:600;">'
-                        f"{html.escape(sender)}</span> {body}")
-            else:
-                m = _NAME_PREFIX_RE.match(msg.get("text", ""))
-                if (m and any(c.isalnum() for c in m.group(1))
-                        and m.group(1).lower() not in _NON_NAME_PREFIXES):
-                    color = sender_color(m.group(1)[:-1])
-                    rest = html.escape(
-                        msg["text"][len(m.group(1)):]).replace("\n", "<br>")
+                if parsed_name:
+                    # keep the colon with the coloured name, and the body
+                    # after it (rest still carries the separating space)
                     body = (f'<span style="color:{color};font-weight:600;">'
-                            f"{html.escape(m.group(1))}</span>{rest}")
+                            f"{html.escape(sender)}:</span>"
+                            + html.escape(rest).replace("\n", "<br>"))
+                else:
+                    body = (f'<span style="color:{color};font-weight:600;">'
+                            f"{html.escape(sender)}</span> "
+                            + html.escape(text).replace("\n", "<br>"))
         if msg["dir"] == "out":
             glyph = {
                 "sending": " ⏳",
@@ -421,6 +418,7 @@ class ChatPage(QWidget):
         self._send_seq += 1
         msg["ts"] = int(time.time())
         msg["seq"] = self._send_seq
+        msg.pop("row_id", None)  # the retry persists a fresh row
         self._set_status(chat, index, "sending")
         self._dispatch(chat, msg.get("text", ""))
 
@@ -622,11 +620,19 @@ class ChatPage(QWidget):
         chat = self.chats.get(echo.get("key"))
         if chat is None:
             return
+        row_id = echo.get("row_id")
         target = None
-        for i, msg in enumerate(chat["messages"]):
-            if (msg["dir"] == "out" and msg.get("text") == echo.get("text")
-                    and msg.get("status") != "failed"):
-                target = i  # newest matching sent bubble wins
+        if row_id is not None:
+            # stable key: the persisted row the backend matched the frame to
+            for i, msg in enumerate(chat["messages"]):
+                if msg["dir"] == "out" and msg.get("row_id") == row_id:
+                    target = i
+                    break
+        if target is None:
+            for i, msg in enumerate(chat["messages"]):
+                if (msg["dir"] == "out" and msg.get("text") == echo.get("text")
+                        and msg.get("status") != "failed"):
+                    target = i  # newest matching sent bubble wins
         if target is None:
             return
         msg = chat["messages"][target]
@@ -666,6 +672,10 @@ class ChatPage(QWidget):
                      for m in chat["messages"]}
             fresh = [m for m in msgs
                      if (m.get("dir"), m.get("ts"), m.get("text")) not in known]
+            for m in fresh:
+                # echoes persisted with the row: badges survive restarts
+                if m.get("echoes") and not m.get("echo"):
+                    m["echo"] = {"list": m["echoes"]}
             if fresh:
                 chat["messages"] = fresh + chat["messages"]
                 if self.current_key == key:
@@ -685,6 +695,19 @@ class ChatPage(QWidget):
         for i, msg in enumerate(chat["messages"]):
             if msg["dir"] == "out" and msg.get("status") == "sending":
                 self._set_status(chat, i, "sent" if ok else "failed")
+                return
+
+    def _on_message_stored(self, ref, row_id):
+        """The backend persisted our outgoing message; stamp the row id on
+        the bubble so echoes find it by a stable key even when the text is
+        duplicated."""
+        chat = self.chats.get(ref)
+        if chat is None:
+            return
+        for msg in chat["messages"]:
+            if (msg["dir"] == "out" and not msg.get("row_id")
+                    and msg.get("status") in ("sending", "sent")):
+                msg["row_id"] = row_id
                 return
 
     def _on_send_ack(self, ack):

@@ -9,6 +9,7 @@ Public methods are meant to be called from the GUI thread only.
 """
 
 import asyncio
+import hashlib
 import logging
 import threading
 import time
@@ -74,8 +75,43 @@ _PACKET_LOG_EVENTS = (
 _LOG_TEXT_CLIP = 80
 
 # retransmissions of one send come back from neighbouring nodes within a
-# few seconds; beyond this window a matching received frame is a new send
-_ECHO_WINDOW_S = 15
+# few seconds; the window only bounds how long a sent row stays an echo
+# target (candidates come from the persisted history, so the window may
+# be generous — echoes keep matching across GUI restarts)
+_ECHO_WINDOW_S = 300
+
+# The firmware prepends the sending node's name ("<name>: ") to every
+# channel post (BaseChatMesh::sendGroupMessage), so the prefix is the only
+# source-node signal a channel frame carries; the chat page colours
+# senders with the same rules.
+_NON_NAME_PREFIXES = {"re", "fw", "note", "http", "https", "www"}
+
+
+def split_name_prefix(text):
+    """Split a channel post into (sender name or None, body without the
+    prefix).  Plain string scan: the prefix ends at the first colon, at
+    most 40 chars in, with no newline before it.  A leading token that is
+    not name-like (URL, "Re:", ...) is part of the body, not a sender."""
+    text = str(text or "")
+    cut = text.find(":")
+    head = text[:cut] if cut != -1 else ""
+    if (0 < len(head) <= 40 and "\n" not in head
+            and any(c.isalnum() for c in head)
+            and head.lower() not in _NON_NAME_PREFIXES):
+        return head, text[cut + 1:]
+    return None, text
+
+
+def _msg_hash(sender_ts, text):
+    """Correlation key the library itself uses for channel frames: the
+    first 4 bytes of SHA256(sender_timestamp LE || text bytes), as hex
+    (meshcore reader.py CHANNEL_MSG_RECV / meshcore_parser msg_hash)."""
+    try:
+        ts_bytes = int(sender_ts).to_bytes(4, "little")
+    except (TypeError, ValueError, OverflowError):
+        return None
+    raw = str(text or "").encode("utf-8", "ignore")
+    return hashlib.sha256(ts_bytes + raw).digest()[0:4].hex()
 
 
 def _format_path(hex_path, hash_size=None):
@@ -122,6 +158,7 @@ class MeshBackend(QObject):
     send_ack = Signal(dict)
     command_result = Signal(str, bool, str)
     send_outcome = Signal(str, bool, str)  # ref, ok, detail
+    message_stored = Signal(str, int)  # ref (chat key), persisted row id
     stats_updated = Signal(dict)
     rf_check_progress = Signal(str)
     rf_check_result = Signal(dict)
@@ -147,8 +184,8 @@ class MeshBackend(QObject):
         self._contact_names = {}   # public_key -> adv_name, for packet log
         self._channel_names = {}   # channel_idx -> name, for packet log
         self._channel_idx_by_name = {}  # name -> channel_idx, for RF-log echoes
+        self._self_name = ""  # our node name, from SELF_INFO (echo source match)
         self._history = MessageHistory()
-        self._pending_echo = []  # recent outgoing channel sends (echo match)
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -471,12 +508,15 @@ class MeshBackend(QObject):
             self.history_loaded.emit(data)
 
     def _history_add(self, chat_key, direction, ts, text,
-                     snr=None, rssi=None, status=None, sender=None):
-        """Persist one message; a broken history store must not break chat."""
+                     snr=None, rssi=None, status=None, sender=None,
+                     sender_ts=None, msg_hash=None, path=None):
+        """Persist one message; a broken history store must not break chat.
+        Returns the row id (None when the store is broken)."""
         try:
             return self._history.add(chat_key, direction, ts, text,
                                      snr=snr, rssi=rssi, status=status,
-                                     sender=sender)
+                                     sender=sender, sender_ts=sender_ts,
+                                     msg_hash=msg_hash, path=path)
         except Exception as exc:
             log.warning("history write failed: %r", exc)
             return None
@@ -935,57 +975,82 @@ class MeshBackend(QObject):
                 return self._name_for_key_prefix(value[:12]) or value[:6]
         return ""
 
-    def _remember_pending_echo(self, key, text):
-        """Track a sent channel message so a mesh echo can be matched to it."""
-        self._pending_echo.append({"key": key, "text": text,
-                                   "ts": int(time.time())})
-        if len(self._pending_echo) > 50:
-            del self._pending_echo[:-50]
+    def _is_our_post(self, text):
+        """Whether a received channel frame can be an echo of our send.
+        The firmware stamps the sending node's name ("<name>: ") onto
+        every channel post, so the prefix is the source-node signal: a
+        frame carrying another node's name is never our echo, even when
+        the body matches.  Without our name (SELF_INFO not seen) or
+        without a recognizable prefix (legacy firmware), text decides
+        alone."""
+        if not self._self_name:
+            return True
+        name = self._self_name.strip().lower()
+        if text.lower().startswith(name + ":"):
+            return True  # the firmware-stamped prefix of our own name
+        src_name, _ = split_name_prefix(text)
+        if src_name is None:
+            return True  # no recognizable prefix: cannot rule us out
+        return src_name.strip().lower() == name
 
     @staticmethod
     def _echo_text_matches(received, sent):
-        """The sent text is the correlation key, but received frames may
-        carry a "Name: " sender prefix (newer firmware prepends the node
-        name to channel posts), so accept an exact match or that suffix."""
-        return received == sent or received.endswith(": " + sent)
+        """The sent text stays the correlation key once the source node
+        matched: accept the raw text (no prefix on the wire) or the
+        prefix-stripped body — the firmware's "<name>: " prefix leaves a
+        leading space in it, while sent text is stripped at input."""
+        _, body = split_name_prefix(received)
+        return received == sent or body.strip() == sent
 
     def _match_pending_echo(self, key, text):
-        """Match a received frame to one of our recent sends (same chat and
-        text); echoes carry no sender identity, so text is the only reliable
-        correlation.  The oldest unmatched send wins; once matched, the
-        entry stays eligible for a short window so further retransmissions
-        of the same send count as additional echoes."""
-        now = time.time()
-        for entry in self._pending_echo:
-            if (entry["key"] == key and not entry.get("matched")
-                    and self._echo_text_matches(text, entry["text"])):
-                entry["matched"] = True
-                return entry
-        best = None
-        for entry in self._pending_echo:
-            if (entry["key"] == key and entry.get("matched")
-                    and self._echo_text_matches(text, entry["text"])
-                    and now - entry["ts"] <= _ECHO_WINDOW_S
-                    and (best is None or entry["ts"] < best["ts"])):
-                best = entry
-        return best
+        """Match a received channel frame to one of our recent sends.
+        Candidates come from the persisted outgoing rows — so echoes keep
+        matching across GUI restarts — within the eligibility window,
+        oldest unmatched first; retransmissions of one send accumulate
+        on the row they matched."""
+        if not self._is_our_post(text):
+            return None
+        now = int(time.time())
+        try:
+            candidates = self._history.sent_candidates(key,
+                                                       now - _ECHO_WINDOW_S)
+        except Exception as exc:
+            log.warning("echo candidate lookup failed: %r", exc)
+            return None
+        for cand in candidates:
+            if self._echo_text_matches(text, cand["text"]):
+                return cand
+        return None
 
     def _record_channel_echo(self, idx, text, snr, rssi, path,
-                             path_hash_size=None):
+                             path_hash_size=None, sender_ts=None):
         """One received frame that may be an echo of our send on channel
-        idx: accumulate it on the pending send and emit the full echo list
-        so the chat page can enrich the sent bubble."""
-        entry = self._match_pending_echo(f"chan:{idx}", text)
-        if entry is None:
+        idx: record it on the persisted outgoing row and emit the full
+        echo list so the chat page can enrich the sent bubble."""
+        key = f"chan:{idx}"
+        cand = self._match_pending_echo(key, text)
+        if cand is None:
             return False
-        entry.setdefault("echoes", []).append(
-            {"snr": snr, "rssi": rssi,
-             "path": _format_path(path, path_hash_size)})
-        # the chat page matches bubbles by the SENT text; the received
-        # frame may carry a "Name: " prefix, so emit the entry's text
-        self.channel_echo.emit({"key": f"chan:{idx}", "channel_idx": idx,
-                                "text": entry["text"], "ts": entry["ts"],
-                                "echoes": entry["echoes"]})
+        row_id = cand["id"]
+        echo_path = _format_path(path, path_hash_size)
+        try:
+            self._history.add_echo(row_id, int(time.time()), snr=snr,
+                                   rssi=rssi, path=echo_path)
+            if sender_ts and not cand.get("sender_ts"):
+                self._history.update_correlation(
+                    row_id, int(sender_ts), _msg_hash(sender_ts, text))
+            # the UI promotes the bubble on the first echo; keep the row
+            # in step so the badge and status survive a restart
+            self._history.update_status(row_id, "delivered")
+            echoes = self._history.echoes_for(row_id)
+        except Exception as exc:
+            log.warning("echo record failed: %r", exc)
+            return False
+        # the chat page targets the bubble by row id, falling back to the
+        # SENT text (the frame's text carries the firmware's name prefix)
+        self.channel_echo.emit({"key": key, "channel_idx": idx,
+                                "row_id": row_id, "text": cand["text"],
+                                "ts": cand["ts"], "echoes": echoes})
         return True
 
     def _on_rx_log_data(self, ev):
@@ -1007,7 +1072,8 @@ class MeshBackend(QObject):
             return
         self._record_channel_echo(idx, str(text), payload.get("snr"),
                                   payload.get("rssi"), payload.get("path"),
-                                  payload.get("path_hash_size"))
+                                  payload.get("path_hash_size"),
+                                  sender_ts=payload.get("sender_timestamp"))
 
     def _log_tx(self, kind, text):
         """Emit one TX packet-log entry, called once a send is accepted."""
@@ -1145,8 +1211,11 @@ class MeshBackend(QObject):
                          f"to {self._tx_destination_name(dst)}: {self._clip_text(text)}")
             self.command_result.emit("send message", True, "handed to radio")
             self.send_outcome.emit(ref, True, "handed to radio")
-            self._history_add(self._dst_history_key(dst, ref), "out",
-                              int(time.time()), text, status="sent")
+            key = self._dst_history_key(dst, ref)
+            row_id = self._history_add(key, "out",
+                                       int(time.time()), text, status="sent")
+            if row_id is not None:
+                self.message_stored.emit(ref or key, row_id)
 
     async def _send_channel(self, chan_idx, text, ref=""):
         mc = self._mc
@@ -1173,9 +1242,11 @@ class MeshBackend(QObject):
                          f"{self._channel_label(chan_idx)}: {self._clip_text(text)}")
             self.command_result.emit("send message", True, "handed to radio")
             self.send_outcome.emit(ref, True, "handed to radio")
-            self._history_add(ref or f"chan:{chan_idx}", "out",
-                              int(time.time()), text, status="sent")
-            self._remember_pending_echo(ref or f"chan:{chan_idx}", text)
+            key = ref or f"chan:{chan_idx}"
+            row_id = self._history_add(key, "out",
+                                       int(time.time()), text, status="sent")
+            if row_id is not None:
+                self.message_stored.emit(key, row_id)
 
     def _run_command(self, label, coro_factory):
         mc = self._mc
@@ -1208,6 +1279,7 @@ class MeshBackend(QObject):
     # ------------------------------------------------------------------ #
     def _on_self_info(self, ev):
         if isinstance(ev.payload, dict):
+            self._self_name = str(ev.payload.get("name") or "").strip()
             self.self_info.emit(dict(ev.payload))
 
     def _on_device_info(self, ev):
@@ -1227,12 +1299,20 @@ class MeshBackend(QObject):
     def _on_contact_message(self, ev):
         msg = _clean(ev.payload)
         msg["direction"] = "in"
-        self.contact_message.emit(msg)
         prefix = str(msg.get("pubkey_prefix", ""))[:6]
-        if prefix:
-            self._history_add(
-                f"dm:{prefix}", "in", msg.get("sender_timestamp") or time.time(),
-                msg.get("text", ""), snr=msg.get("SNR"), rssi=msg.get("RSSI"))
+        if not prefix:
+            self.contact_message.emit(msg)
+            return
+        key = f"dm:{prefix}"
+        sender_ts = msg.get("sender_timestamp")
+        msg_hash = _msg_hash(sender_ts, msg.get("text", ""))
+        if self._msg_hash_exists(key, msg_hash):
+            return  # redelivery of a message we already persisted
+        self.contact_message.emit(msg)
+        self._history_add(key, "in", sender_ts or time.time(),
+                          msg.get("text", ""), snr=msg.get("SNR"),
+                          rssi=msg.get("RSSI"), sender_ts=sender_ts,
+                          msg_hash=msg_hash)
 
     def _on_channel_message(self, ev):
         msg = _clean(ev.payload)
@@ -1243,18 +1323,41 @@ class MeshBackend(QObject):
             hash_size = (mode + 1) if isinstance(mode, int) and mode >= 0 else None
             if self._record_channel_echo(idx, str(msg.get("text", "")),
                                          msg.get("SNR"), msg.get("RSSI"),
-                                         msg.get("path"), hash_size):
+                                         msg.get("path"), hash_size,
+                                         sender_ts=msg.get("sender_timestamp")):
                 return
-        sender = self._sender_name(msg)
+        text = str(msg.get("text", ""))
+        # the firmware stamps the sender's node name onto every channel
+        # post; persist it so the chat page keeps the colored name across
+        # restarts without re-parsing the text
+        sender_name, _ = split_name_prefix(text)
+        sender = sender_name or self._sender_name(msg)
         if sender:
             msg["sender"] = sender
+        if idx is None:
+            self.channel_message.emit(msg)
+            return
+        key = f"chan:{idx}"
+        sender_ts = msg.get("sender_timestamp")
+        msg_hash = _msg_hash(sender_ts, text)
+        if self._msg_hash_exists(key, msg_hash):
+            return  # redelivery of a message we already persisted
         self.channel_message.emit(msg)
-        idx = msg.get("channel_idx")
-        if idx is not None:
-            self._history_add(
-                f"chan:{idx}", "in", msg.get("sender_timestamp") or time.time(),
-                msg.get("text", ""), snr=msg.get("SNR"), rssi=msg.get("RSSI"),
-                sender=sender or None)
+        self._history_add(key, "in", sender_ts or time.time(), text,
+                          snr=msg.get("SNR"), rssi=msg.get("RSSI"),
+                          sender=sender or None, sender_ts=sender_ts,
+                          msg_hash=msg_hash, path=msg.get("path"))
+
+    def _msg_hash_exists(self, chat_key, msg_hash):
+        """Dedup guard for redelivered frames; a broken store never blocks
+        a message from showing."""
+        if not msg_hash:
+            return False
+        try:
+            return self._history.find_by_msg_hash(chat_key, msg_hash) is not None
+        except Exception as exc:
+            log.warning("history dedup lookup failed: %r", exc)
+            return False
 
     def _on_ack(self, ev):
         self.send_ack.emit({
