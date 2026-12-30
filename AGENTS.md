@@ -46,6 +46,8 @@ relatively; `pyproject.toml` at the repo root packages them and exposes the
 
 ## Conventions
 
+- Do not commit or push: the user owns git (staging, commits, pushes). Leave
+  changes in the working tree for review.
 - New pages go into the `sidebar.py` page list and the `mainwindow.py` stack.
 - Backend methods run on the asyncio thread; widgets are only touched from the
   main thread. Cross that boundary with signals, never direct calls.
