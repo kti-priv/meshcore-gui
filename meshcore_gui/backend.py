@@ -68,10 +68,27 @@ _PACKET_LOG_EVENTS = (
     EventType.CONTACT_MSG_RECV, EventType.CHANNEL_MSG_RECV,
     EventType.ADVERTISEMENT, EventType.PATH_UPDATE, EventType.NEW_CONTACT,
     EventType.ACK, EventType.MESSAGES_WAITING,
-    EventType.RAW_DATA,
+    EventType.RAW_DATA, EventType.RX_LOG_DATA,
 )
 
 _LOG_TEXT_CLIP = 80
+
+# retransmissions of one send come back from neighbouring nodes within a
+# few seconds; beyond this window a matching received frame is a new send
+_ECHO_WINDOW_S = 15
+
+
+def _format_path(hex_path, hash_size=None):
+    """Render raw path-hash hex as per-hop tokens ("a1b2c3→d4e5f6") the way
+    the phone app does; keep the raw string when grouping is not exact."""
+    path = str(hex_path or "")
+    if not path:
+        return ""
+    size = hash_size if isinstance(hash_size, int) and 1 <= hash_size <= 4 else 3
+    chars = 2 * size
+    if len(path) % chars:
+        return path
+    return "→".join(path[i:i + chars] for i in range(0, len(path), chars))
 
 
 def _diff_stats(t0, t1):
@@ -101,6 +118,7 @@ class MeshBackend(QObject):
     contacts_loaded = Signal(dict)
     contact_message = Signal(dict)
     channel_message = Signal(dict)
+    channel_echo = Signal(dict)  # mesh echo of our own channel send
     send_ack = Signal(dict)
     command_result = Signal(str, bool, str)
     send_outcome = Signal(str, bool, str)  # ref, ok, detail
@@ -128,7 +146,9 @@ class MeshBackend(QObject):
         self._contacts = {}        # public_key -> contact dict, for probes/CLI
         self._contact_names = {}   # public_key -> adv_name, for packet log
         self._channel_names = {}   # channel_idx -> name, for packet log
+        self._channel_idx_by_name = {}  # name -> channel_idx, for RF-log echoes
         self._history = MessageHistory()
+        self._pending_echo = []  # recent outgoing channel sends (echo match)
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -374,6 +394,13 @@ class MeshBackend(QObject):
         try:
             cx = BLEConnection(address=self._address, pin=self._pin)
             mc = MeshCore(cx, only_error=True, auto_reconnect=True)
+            try:
+                # channel posts in the RF log (0x88) are AES-encrypted; the
+                # library decrypts them with the channel secrets it keeps,
+                # which is the only way an echo of our own send is readable
+                mc.set_decrypt_channel_logs(True)
+            except Exception:
+                log.debug("channel log decryption unavailable")
             res = await asyncio.wait_for(mc.connect(), timeout=25)
         except asyncio.TimeoutError:
             self._connected = False
@@ -497,7 +524,9 @@ class MeshBackend(QObject):
             chan.pop("channel_secret", None)
             name = str(chan.get("channel_name") or "").strip()
             if name:
-                self._channel_names[chan.get("channel_idx", idx)] = name
+                cidx = chan.get("channel_idx", idx)
+                self._channel_names[cidx] = name
+                self._channel_idx_by_name[name] = cidx
             channels.append(chan)
         self.channels_loaded.emit(channels)
 
@@ -867,6 +896,7 @@ class MeshBackend(QObject):
         mc.subscribe(EventType.CONTACTS, self._on_contacts)
         mc.subscribe(EventType.CONTACT_MSG_RECV, self._on_contact_message)
         mc.subscribe(EventType.CHANNEL_MSG_RECV, self._on_channel_message)
+        mc.subscribe(EventType.RX_LOG_DATA, self._on_rx_log_data)
         mc.subscribe(EventType.ACK, self._on_ack)
         mc.subscribe(EventType.CONNECTED, self._on_connected)
         mc.subscribe(EventType.DISCONNECTED, self._on_disconnected)
@@ -904,6 +934,80 @@ class MeshBackend(QObject):
             if value:
                 return self._name_for_key_prefix(value[:12]) or value[:6]
         return ""
+
+    def _remember_pending_echo(self, key, text):
+        """Track a sent channel message so a mesh echo can be matched to it."""
+        self._pending_echo.append({"key": key, "text": text,
+                                   "ts": int(time.time())})
+        if len(self._pending_echo) > 50:
+            del self._pending_echo[:-50]
+
+    @staticmethod
+    def _echo_text_matches(received, sent):
+        """The sent text is the correlation key, but received frames may
+        carry a "Name: " sender prefix (newer firmware prepends the node
+        name to channel posts), so accept an exact match or that suffix."""
+        return received == sent or received.endswith(": " + sent)
+
+    def _match_pending_echo(self, key, text):
+        """Match a received frame to one of our recent sends (same chat and
+        text); echoes carry no sender identity, so text is the only reliable
+        correlation.  The oldest unmatched send wins; once matched, the
+        entry stays eligible for a short window so further retransmissions
+        of the same send count as additional echoes."""
+        now = time.time()
+        for entry in self._pending_echo:
+            if (entry["key"] == key and not entry.get("matched")
+                    and self._echo_text_matches(text, entry["text"])):
+                entry["matched"] = True
+                return entry
+        best = None
+        for entry in self._pending_echo:
+            if (entry["key"] == key and entry.get("matched")
+                    and self._echo_text_matches(text, entry["text"])
+                    and now - entry["ts"] <= _ECHO_WINDOW_S
+                    and (best is None or entry["ts"] < best["ts"])):
+                best = entry
+        return best
+
+    def _record_channel_echo(self, idx, text, snr, rssi, path,
+                             path_hash_size=None):
+        """One received frame that may be an echo of our send on channel
+        idx: accumulate it on the pending send and emit the full echo list
+        so the chat page can enrich the sent bubble."""
+        entry = self._match_pending_echo(f"chan:{idx}", text)
+        if entry is None:
+            return False
+        entry.setdefault("echoes", []).append(
+            {"snr": snr, "rssi": rssi,
+             "path": _format_path(path, path_hash_size)})
+        # the chat page matches bubbles by the SENT text; the received
+        # frame may carry a "Name: " prefix, so emit the entry's text
+        self.channel_echo.emit({"key": f"chan:{idx}", "channel_idx": idx,
+                                "text": entry["text"], "ts": entry["ts"],
+                                "echoes": entry["echoes"]})
+        return True
+
+    def _on_rx_log_data(self, ev):
+        """RF log push (0x88): every packet the radio hears over the air,
+        emitted before the firmware's dedup drops retransmissions of our
+        own sends (TX packets are marked seen), so this is the path by
+        which an echo of our send actually reaches the client."""
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        text = payload.get("message")  # decrypted channel text; set only
+        if not text:                   # for known, decryptable channels
+            log.debug("rx log frame without decrypted text: %s",
+                      payload.get("payload_typename") or "?")
+            return
+        idx = self._channel_idx_by_name.get(
+            str(payload.get("chan_name") or "").strip())
+        if idx is None:
+            log.debug("rx log frame on unknown channel: %r",
+                      payload.get("chan_name"))
+            return
+        self._record_channel_echo(idx, str(text), payload.get("snr"),
+                                  payload.get("rssi"), payload.get("path"),
+                                  payload.get("path_hash_size"))
 
     def _log_tx(self, kind, text):
         """Emit one TX packet-log entry, called once a send is accepted."""
@@ -976,6 +1080,24 @@ class MeshBackend(QObject):
         if etype == EventType.RAW_DATA:
             return {"ts": ts, "kind": "RX raw",
                     "text": self._link_extra(payload) or "raw frame"}
+        if etype == EventType.RX_LOG_DATA:
+            # the 0x88 RF log: every packet the radio hears over the air,
+            # including retransmissions of our own sends
+            idx = self._channel_idx_by_name.get(
+                str(payload.get("chan_name") or "").strip())
+            text = payload.get("message")  # decrypted channel text
+            if text:
+                body = (f"{self._channel_label(idx)}: "
+                        if idx is not None else "")
+                body += self._clip_text(text)
+            else:
+                bits = [str(payload.get("payload_typename") or "?")]
+                hops = payload.get("path_len")
+                if isinstance(hops, int):
+                    bits.append(f"{hops} hop" + ("s" if hops != 1 else ""))
+                body = " ".join(bits)
+            return {"ts": ts, "kind": "RX log",
+                    "text": body + self._link_extra(payload)}
         return None
 
     @staticmethod
@@ -989,10 +1111,11 @@ class MeshBackend(QObject):
     def _link_extra(payload):
         """RSSI/SNR suffix when the payload carries link quality."""
         bits = []
-        snr = payload.get("SNR")
+        # message events carry SNR/RSSI, the 0x88 log lowercase snr/rssi
+        snr = payload.get("SNR", payload.get("snr"))
         if isinstance(snr, (int, float)):
             bits.append(f"SNR {snr:.1f}")
-        rssi = payload.get("RSSI")
+        rssi = payload.get("RSSI", payload.get("rssi"))
         if isinstance(rssi, (int, float)):
             bits.append(f"{rssi} dBm")
         return f"  [{', '.join(bits)}]" if bits else ""
@@ -1052,6 +1175,7 @@ class MeshBackend(QObject):
             self.send_outcome.emit(ref, True, "handed to radio")
             self._history_add(ref or f"chan:{chan_idx}", "out",
                               int(time.time()), text, status="sent")
+            self._remember_pending_echo(ref or f"chan:{chan_idx}", text)
 
     def _run_command(self, label, coro_factory):
         mc = self._mc
@@ -1113,6 +1237,14 @@ class MeshBackend(QObject):
     def _on_channel_message(self, ev):
         msg = _clean(ev.payload)
         msg["direction"] = "in"
+        idx = msg.get("channel_idx")
+        if idx is not None:
+            mode = msg.get("path_hash_mode")
+            hash_size = (mode + 1) if isinstance(mode, int) and mode >= 0 else None
+            if self._record_channel_echo(idx, str(msg.get("text", "")),
+                                         msg.get("SNR"), msg.get("RSSI"),
+                                         msg.get("path"), hash_size):
+                return
         sender = self._sender_name(msg)
         if sender:
             msg["sender"] = sender

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
+from meshcore.events import EventType
 from meshcore_gui.backend import MeshBackend
 from meshcore_gui.history import MessageHistory
 from meshcore_gui.mainwindow import MainWindow
@@ -78,6 +79,53 @@ with tempfile.TemporaryDirectory() as td:
     assert b2._history.load()["dm:aaaaaa"][1]["status"] == "delivered"
     b2._load_history()
     assert set(got) == {"dm:aaaaaa", "chan:3"}, got
+    # a received echo of our own send enriches that bubble instead of
+    # becoming a duplicate incoming message
+    echoed_in = []
+    echo_got = {}
+    b2.channel_message.connect(lambda d: echoed_in.append(d))
+    b2.channel_echo.connect(lambda d: echo_got.update(d))
+    b2._channel_names[3] = "test-chan"
+    b2._channel_idx_by_name["test-chan"] = 3
+    b2._remember_pending_echo("chan:3", "chan hi")
+    b2._on_channel_message(types.SimpleNamespace(payload={
+        "channel_idx": 3, "text": "chan hi", "sender_timestamp": now + 1,
+        "SNR": -6.5, "RSSI": -88, "path": "a1b2c3d4e5f6",
+        "path_hash_mode": 2}))
+    assert not echoed_in, echoed_in
+    assert echo_got.get("key") == "chan:3", echo_got
+    assert echo_got["echoes"][0] == {"snr": -6.5, "rssi": -88,
+                                     "path": "a1b2c3→d4e5f6"}, echo_got
+    assert [m["text"] for m in b2._history.load()["chan:3"]] == ["chan hi"]
+    # echoes actually arrive via the RF log (0x88): the firmware marks its
+    # own TX packets seen, dropping retransmissions before CHANNEL_MSG_RECV
+    b2._remember_pending_echo("chan:3", "log hi")
+    # newer firmware prepends the sender name to the post text
+    b2._on_rx_log_data(types.SimpleNamespace(payload={
+        "message": "Mobu_c3b8: log hi", "chan_name": "test-chan",
+        "snr": -6.5, "rssi": -88, "path": "a1b2c3d4e5f6",
+        "path_hash_size": 3}))
+    assert echo_got.get("key") == "chan:3", echo_got
+    assert echo_got["text"] == "log hi", echo_got  # sent text, not prefixed
+    assert echo_got["echoes"][0]["snr"] == -6.5, echo_got
+    # a further retransmission of the same send counts as another echo
+    b2._on_rx_log_data(types.SimpleNamespace(payload={
+        "message": "log hi", "chan_name": "test-chan", "snr": -9.5,
+        "rssi": -95, "path": "ff00ff", "path_hash_size": 3}))
+    assert len(echo_got["echoes"]) == 2, echo_got
+    # log frames without decrypted channel text are ignored
+    b2._on_rx_log_data(types.SimpleNamespace(payload={"rssi": -60}))
+    assert len(echo_got["echoes"]) == 2, echo_got
+    # the RF log also feeds the diagnostics packet log
+    log_entry = b2._packet_event_entry(types.SimpleNamespace(
+        type=EventType.RX_LOG_DATA,
+        payload={"message": "log hi", "chan_name": "test-chan",
+                 "snr": -6.5, "rssi": -88, "path_len": 2,
+                 "payload_typename": "GROUP"}))
+    assert log_entry and log_entry["kind"] == "RX log", log_entry
+    assert "test-chan" in log_entry["text"], log_entry
+    assert "SNR -6.5" in log_entry["text"], log_entry
+    assert "-88 dBm" in log_entry["text"], log_entry
     # an unwritable store must degrade, never raise
     b2._history = MessageHistory("/proc/no-such-dir/h.db")
     b2._history_add("dm:x", "in", now, "x")
@@ -156,6 +204,28 @@ plain_html = page._bubble_html({"dir": "in", "ts": now, "text": "no name here"},
                                chan_chat)
 assert "font-weight:600" not in plain_html, plain_html
 
+# mesh echo enriches the sent bubble (promotes it, shows SNR/path)
+chan_chat["messages"].append({"dir": "out", "text": "ping", "ts": now + 4,
+                              "status": "sent"})
+page._append_row(chan_chat, len(chan_chat["messages"]) - 1)
+backend.channel_echo.emit({"key": "chan:3", "channel_idx": 3, "text": "ping",
+                           "ts": now + 4,
+                           "echoes": [{"snr": -6.5, "rssi": -88,
+                                       "path": "a1b2c3→d4e5f6"}]})
+echo_bubble = page.chats["chan:3"]["rows"][-1]["bubble"].text()
+assert "echo:" in echo_bubble and "SNR -6.5" in echo_bubble, echo_bubble
+assert "a1b2c3→d4e5f6" in echo_bubble, echo_bubble
+assert chan_chat["messages"][-1]["status"] == "delivered", chan_chat["messages"][-1]
+# further retransmissions raise the echo counter on the same bubble
+backend.channel_echo.emit({"key": "chan:3", "channel_idx": 3, "text": "ping",
+                           "ts": now + 4,
+                           "echoes": [{"snr": -6.5, "rssi": -88,
+                                       "path": "a1b2c3→d4e5f6"},
+                                      {"snr": -9.5, "rssi": -95,
+                                       "path": "ff00ff"}]})
+echo_bubble = page.chats["chan:3"]["rows"][-1]["bubble"].text()
+assert "echo ×2:" in echo_bubble, echo_bubble
+
 # history-only thread for an unknown peer survives list rebuilds
 # (prefix must not collide with a fixture contact's first 6 hex chars)
 backend.history_loaded.emit({"dm:e5f7a9": [
@@ -185,7 +255,7 @@ assert "1 new" in dm_item.text()
 # spin a real event loop (processEvents alone does not honour deleteLater)
 QTimer.singleShot(60, app.quit)
 app.exec()
-assert len(page.chats["chan:3"]["rows"]) == 3, page.chats["chan:3"]["rows"]
+assert len(page.chats["chan:3"]["rows"]) == 4, page.chats["chan:3"]["rows"]
 window.grab().save(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "_chat_smoke.png"))
 print("chat page smoke OK — screenshot saved")

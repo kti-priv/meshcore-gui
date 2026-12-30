@@ -149,6 +149,7 @@ class ChatPage(QWidget):
         backend.channels_loaded.connect(self._on_channels_loaded)
         backend.contacts_loaded.connect(self._on_contacts_loaded)
         backend.channel_message.connect(self._on_channel_message)
+        backend.channel_echo.connect(self._on_channel_echo)
         backend.contact_message.connect(self._on_contact_message)
         backend.command_result.connect(self._on_command_result)
         backend.send_ack.connect(self._on_send_ack)
@@ -297,8 +298,24 @@ class ChatPage(QWidget):
                 "delivered": " ✓✓",
                 "failed": " ✗ failed",
             }.get(msg.get("status"), "")
-            return (f'{body} &nbsp;<span style="color:#d1fae5; '
-                    f'font-size:10px;">{stamp}{glyph}</span>')
+            stamp_html = (f'<span style="color:#d1fae5; font-size:10px;">'
+                          f'{stamp}{glyph}</span>')
+            echoes = (msg.get("echo") or {}).get("list") or []
+            if echoes:
+                first = echoes[0]
+                parts = []
+                if first.get("snr") is not None:
+                    parts.append(f"SNR {first['snr']} dB")
+                if first.get("rssi") is not None:
+                    parts.append(f"RSSI {first['rssi']}")
+                if first.get("path"):
+                    parts.append(f"path {first['path']}")
+                if parts:
+                    times = f" ×{len(echoes)}" if len(echoes) > 1 else ""
+                    stamp_html += (f'<br><span style="color:#8b93a7; '
+                                   f'font-size:10px;">echo{times}: '
+                                   f'{" · ".join(parts)}</span>')
+            return f"{body} &nbsp;{stamp_html}"
         return (f'{body} &nbsp;<span style="color:#8b93a7; '
                 f'font-size:10px;">{stamp}</span>')
 
@@ -599,6 +616,27 @@ class ChatPage(QWidget):
         if idx is None:
             return
         self._store_message(self._ensure_channel_chat(idx), msg)
+
+    def _on_channel_echo(self, echo):
+        """A mesh echo of our own send: attach SNR/path to that bubble."""
+        chat = self.chats.get(echo.get("key"))
+        if chat is None:
+            return
+        target = None
+        for i, msg in enumerate(chat["messages"]):
+            if (msg["dir"] == "out" and msg.get("text") == echo.get("text")
+                    and msg.get("status") != "failed"):
+                target = i  # newest matching sent bubble wins
+        if target is None:
+            return
+        msg = chat["messages"][target]
+        msg["echo"] = {"list": echo.get("echoes") or []}
+        if msg.get("status") != "delivered":
+            self._set_status(chat, target, "delivered")
+        else:
+            rows = chat.get("rows") or []
+            if target < len(rows) and rows[target].get("bubble") is not None:
+                rows[target]["bubble"].setText(self._bubble_html(msg, chat))
 
     def _on_contact_message(self, msg):
         # pubkey_prefix is 6 bytes (12 hex chars); the canonical chat key —
