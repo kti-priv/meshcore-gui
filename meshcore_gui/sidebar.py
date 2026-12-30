@@ -33,7 +33,7 @@ class Sidebar(QWidget):
 
         title = QLabel("MeshCore")
         title.setObjectName("appTitle")
-        subtitle = QLabel("T096 companion")
+        subtitle = QLabel("companion radio")
         subtitle.setProperty("muted", "true")
         lay.addWidget(title)
         lay.addWidget(subtitle)

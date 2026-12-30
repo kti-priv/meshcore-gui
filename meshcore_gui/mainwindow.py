@@ -13,7 +13,7 @@ class MainWindow(QMainWindow):
     def __init__(self, backend, parent=None):
         super().__init__(parent)
         self.backend = backend
-        self.setWindowTitle("MeshCore — T096 companion")
+        self.setWindowTitle("MeshCore — companion radio")
         self.resize(1140, 720)
 
         root = QWidget()
