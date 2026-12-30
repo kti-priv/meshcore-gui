@@ -1,0 +1,1 @@
+"""MeshCore desktop GUI (PySide6)."""

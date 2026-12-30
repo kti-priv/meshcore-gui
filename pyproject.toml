@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meshcore-gui"
+version = "0.1.0"
+description = "PySide6 desktop GUI for MeshCore companion radio nodes over BLE"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6-Essentials>=6.12",
+    "meshcore>=2.3",
+]
+
+[project.scripts]
+meshcore-gui = "meshcore_gui.main:main"
+
+[tool.setuptools.packages.find]
+include = ["meshcore_gui*"]
