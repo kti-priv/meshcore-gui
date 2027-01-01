@@ -378,7 +378,12 @@ class ToolsPage(QWidget):
             grid.addWidget(name, row, 0, Qt.AlignTop)
             grid.addWidget(val, row, 1)
             row += 1
-        self._probe_result_box.addLayout(grid)
+        # container widget (not a bare nested layout): _clear_probe_result
+        # only deleteLater()s item widgets, and deleting a widget takes its
+        # children with it — a nested layout would leave the labels orphaned.
+        container = QWidget()
+        container.setLayout(grid)
+        self._probe_result_box.addWidget(container)
 
     # ------------------------------------------------------------------ #
     # CLI console
